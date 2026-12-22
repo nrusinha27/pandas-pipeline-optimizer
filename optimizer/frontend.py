@@ -73,6 +73,7 @@ class ParsedProgram:
     source: str
     tree: ast.Module
     symbols: SymbolTable
+    base_dir: Path = field(default_factory=Path.cwd)
 
     @property
     def supported(self) -> bool:
@@ -122,8 +123,14 @@ def parse_source(
     are returned with a false supported flag and the first reason and line.
     """
     tree = build_ast(source)
-    symbols = _build_symbol_table(tree, base_dir)
-    return ParsedProgram(source=source, tree=tree, symbols=symbols)
+    csv_base_dir = Path.cwd() if base_dir is None else Path(base_dir)
+    symbols = _build_symbol_table(tree, csv_base_dir)
+    return ParsedProgram(
+        source=source,
+        tree=tree,
+        symbols=symbols,
+        base_dir=csv_base_dir,
+    )
 
 
 def build_ast(source: str) -> ast.Module:
