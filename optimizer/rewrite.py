@@ -1,4 +1,4 @@
-"""Apply safe source-to-source column-pruning rewrites."""
+"""Apply safe source-to-source pandas pipeline rewrites."""
 
 from __future__ import annotations
 
@@ -8,18 +8,20 @@ import csv
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .analysis import AnalysisResult
-from .ir import IRProgram, OperationKind
+from .analysis import AnalysisResult, analyze_columns
+from .frontend import parse_source
+from .ir import IRProgram, IROperation, OperationKind, build_ir
 
 
 @dataclass(frozen=True)
 class RewriteChange:
-    """A read_csv column-pruning change made to the script."""
+    """One filter-pushdown or read_csv column-pruning change."""
 
     lineno: int
-    source_csv: str
-    columns_removed: tuple[str, ...]
+    source_csv: str | None
     reason: str
+    columns_removed: tuple[str, ...] = ()
+    action: str = "column_pruning"
 
 
 @dataclass(frozen=True)
@@ -42,11 +44,7 @@ def rewrite_source(
     analysis: AnalysisResult,
     base_dir: str | Path | None = None,
 ) -> RewriteResult:
-    """Prune safe read_csv columns using a copied AST.
-
-    Unsupported or uncertain programs and scripts with no applicable pruning
-    are returned byte-for-byte as supplied by the caller.
-    """
+    """Push safe filters and prune safe read_csv columns using a copied AST."""
     if not program.supported:
         return RewriteResult(
             original_source,
@@ -60,102 +58,47 @@ def rewrite_source(
             analysis.unsupported_reason or "Analysis marked the program unsupported.",
         )
 
-    usages = analysis.read_csv_usage
-    if not usages:
-        return RewriteResult(original_source, False, "No read_csv operations were analyzed.")
-
     csv_base_dir = Path.cwd() if base_dir is None else Path(base_dir)
-    original_tree = ast.parse(original_source, mode="exec")
-    edited_tree = copy.deepcopy(original_tree)
-    calls_by_location: dict[tuple[int, int], ast.Call] = {}
-    for node in ast.walk(edited_tree):
-        if isinstance(node, ast.Call) and _is_read_csv_call(node):
-            location = (getattr(node, "lineno", -1), getattr(node, "col_offset", -1))
-            if location in calls_by_location:
-                return RewriteResult(original_source, False, "Ambiguous read_csv source location.")
-            calls_by_location[location] = node
+    edited_tree = copy.deepcopy(ast.parse(original_source, mode="exec"))
+    changes = _pushdown_filters(edited_tree, program)
 
-    changes: list[RewriteChange] = []
+    if changes:
+        candidate_source = _ast_to_source(edited_tree, original_source)
+        try:
+            reparsed = parse_source(candidate_source, base_dir=csv_base_dir)
+        except SyntaxError as error:
+            return RewriteResult(
+                original_source,
+                False,
+                f"Filter movement produced invalid syntax: {error}",
+            )
+        if not reparsed.supported:
+            return RewriteResult(
+                original_source,
+                False,
+                reparsed.unsupported_reason or "Filter movement is unsupported.",
+            )
+        program = build_ir(reparsed)
+        analysis = analyze_columns(program)
+        if not program.supported or not analysis.supported:
+            return RewriteResult(
+                original_source,
+                False,
+                program.unsupported_reason
+                or analysis.unsupported_reason
+                or "Could not reanalyze the moved filter.",
+            )
+        edited_tree = copy.deepcopy(reparsed.tree)
+
     try:
-        for usage in usages:
-            if not usage.pruning_safe:
-                continue
-            if usage.unused:
-                continue
-            if usage.needed_columns is None:
-                raise _RewriteUncertain("Analysis did not provide a known needed-column set.")
-            if not usage.needed_columns:
-                raise _RewriteUncertain("Pruning to an empty column set is unsafe.")
-            if usage.operation_index < 0 or usage.operation_index >= len(program.operations):
-                raise _RewriteUncertain("Analysis refers to a missing IR operation.")
-            operation = program.operations[usage.operation_index]
-            if operation.kind != OperationKind.READ_CSV or not isinstance(operation.node, ast.Call):
-                raise _RewriteUncertain("Analysis does not point to a read_csv AST call.")
-
-            location = (
-                getattr(operation.node, "lineno", -1),
-                getattr(operation.node, "col_offset", -1),
+        changes.extend(
+            _prune_read_csv_columns(
+                edited_tree,
+                program,
+                analysis,
+                csv_base_dir,
             )
-            call = calls_by_location.get(location)
-            if call is None or _read_csv_path(call) != usage.source_csv:
-                raise _RewriteUncertain("Could not match an analyzed read_csv to source.")
-
-            header = _read_csv_header(usage.source_csv, csv_base_dir)
-            if header is None:
-                raise _RewriteUncertain(
-                    f"Could not read the CSV header for {usage.source_csv!r}."
-                )
-            if not usage.needed_columns.issubset(header):
-                raise _RewriteUncertain(
-                    f"Needed columns do not match the header for {usage.source_csv!r}."
-                )
-
-            usecols_keywords = [
-                keyword for keyword in call.keywords if keyword.arg == "usecols"
-            ]
-            if len(usecols_keywords) > 1:
-                raise _RewriteUncertain("Duplicate usecols arguments are ambiguous.")
-            if usecols_keywords:
-                current_columns = _literal_column_list(usecols_keywords[0].value)
-                if current_columns is None:
-                    raise _RewriteUncertain("Existing usecols is not a literal column list.")
-                if not set(current_columns).issubset(header):
-                    raise _RewriteUncertain("Existing usecols contains columns not in the CSV.")
-            else:
-                current_columns = header
-
-            current_set = set(current_columns)
-            if not usage.needed_columns.issubset(current_set):
-                raise _RewriteUncertain("Needed columns are absent from the existing usecols.")
-
-            target_columns = tuple(
-                column for column in header
-                if column in usage.needed_columns
-            )
-            removed = tuple(
-                column for column in header
-                if column in current_set and column not in usage.needed_columns
-            )
-            if not removed:
-                continue
-
-            usecols_value = ast.List(
-                elts=[ast.Constant(value=column) for column in target_columns],
-                ctx=ast.Load(),
-            )
-            if usecols_keywords:
-                usecols_keywords[0].value = usecols_value
-            else:
-                call.keywords.append(ast.keyword(arg="usecols", value=usecols_value))
-
-            changes.append(
-                RewriteChange(
-                    lineno=operation.lineno or getattr(call, "lineno", 1),
-                    source_csv=usage.source_csv or "",
-                    columns_removed=removed,
-                    reason="Columns are not live downstream.",
-                )
-            )
+        )
     except _RewriteUncertain as error:
         return RewriteResult(original_source, False, str(error))
 
@@ -163,20 +106,366 @@ def rewrite_source(
         return RewriteResult(
             original_source,
             False,
-            "No safe read_csv column pruning was applicable.",
+            "No safe filter movement or read_csv column pruning was applicable.",
         )
 
-    ast.fix_missing_locations(edited_tree)
-    rewritten = ast.unparse(edited_tree)
-    if original_source.endswith(("\n", "\r")):
-        rewritten += "\n"
+    rewritten = _ast_to_source(edited_tree, original_source)
     if rewritten == original_source:
-        return RewriteResult(
-            original_source,
-            False,
-            "AST unparse produced no source change.",
-        )
+        return RewriteResult(original_source, False, "AST unparse produced no source change.")
     return RewriteResult(rewritten, True, changes=tuple(changes))
+
+
+def _pushdown_filters(
+    tree: ast.Module,
+    program: IRProgram,
+) -> list[RewriteChange]:
+    operations_at: dict[tuple[OperationKind, int, int], IROperation] = {}
+    operation_indexes: dict[int, int] = {}
+    for index, operation in enumerate(program.operations):
+        operation_indexes[id(operation)] = index
+        if operation.node is not None:
+            line, column = _node_location(operation.node)
+            operations_at[(operation.kind, line, column)] = operation
+
+    # Save candidates before changing the AST so IR source locations remain valid.
+    moves: list[tuple[int, str, str, str, ast.expr, int, str]] = []
+    statements = tree.body
+    for index in range(len(statements) - 1):
+        first, second = statements[index : index + 2]
+        if not isinstance(first, ast.Assign) or not isinstance(second, ast.Assign):
+            continue
+        first_target = _assignment_target(first)
+        second_target = _assignment_target(second)
+        if first_target is None or second_target is None:
+            continue
+
+        producer: IROperation | None = None
+        filter_operation: IROperation | None = None
+        mode = ""
+        source_name = ""
+        intermediate = first_target
+        condition: ast.expr | None = None
+
+        if isinstance(first.value, ast.Subscript) and isinstance(second.value, ast.Subscript):
+            producer = operations_at.get(
+                (OperationKind.SELECT_COLUMNS, *_node_location(first.value))
+            )
+            filter_operation = operations_at.get(
+                (OperationKind.FILTER, *_node_location(second.value))
+            )
+            if (
+                producer is not None
+                and filter_operation is not None
+                and isinstance(first.value.value, ast.Name)
+                and isinstance(second.value.value, ast.Name)
+                and second.value.value.id == intermediate
+                and producer.inputs == (first.value.value.id,)
+                and filter_operation.inputs == (intermediate,)
+                and producer.result == intermediate
+                and filter_operation.result == second_target
+            ):
+                mode = "selection"
+                source_name = first.value.value.id
+                condition = second.value.slice
+
+        if (
+            not mode
+            and isinstance(first.value, ast.Call)
+            and isinstance(second.value, ast.Subscript)
+        ):
+            producer = operations_at.get(
+                (OperationKind.SORT_VALUES, *_node_location(first.value))
+            )
+            filter_operation = operations_at.get(
+                (OperationKind.FILTER, *_node_location(second.value))
+            )
+            if (
+                producer is not None
+                and filter_operation is not None
+                and isinstance(first.value.func, ast.Attribute)
+                and isinstance(first.value.func.value, ast.Name)
+                and isinstance(second.value.value, ast.Name)
+                and second.value.value.id == intermediate
+                and producer.inputs == (first.value.func.value.id,)
+                and filter_operation.inputs == (intermediate,)
+                and producer.result == intermediate
+                and filter_operation.result == second_target
+                and _sort_allows_filter_pushdown(producer)
+            ):
+                mode = "sort"
+                source_name = first.value.func.value.id
+                condition = second.value.slice
+
+        if (
+            not mode
+            or condition is None
+            or producer is None
+            or filter_operation is None
+        ):
+            continue
+        if not _intermediate_used_only_by_filter(
+            statements,
+            index + 1,
+            intermediate,
+            second_target,
+        ):
+            continue
+
+        producer_index = operation_indexes[id(producer)]
+        source_columns = _schema_before_definition(
+            program,
+            producer_index,
+            source_name,
+        )
+        if (
+            source_columns is None
+            or not filter_operation.condition_columns.issubset(source_columns)
+        ):
+            continue
+
+        if mode == "selection":
+            reason = (
+                "Moved the row filter before a column selection; its predicate columns "
+                "exist in the source and the selected intermediate has no other uses."
+            )
+        else:
+            reason = (
+                "Moved the row filter before a stable sort; the index is preserved "
+                "and the sorted intermediate has no other uses."
+            )
+        moves.append(
+            (
+                index,
+                mode,
+                intermediate,
+                source_name,
+                copy.deepcopy(condition),
+                filter_operation.lineno or getattr(second.value, "lineno", 1),
+                reason,
+            )
+        )
+
+    changes: list[RewriteChange] = []
+    removed_statements: list[int] = []
+    for index, mode, intermediate, source_name, condition, line, reason in moves:
+        first = statements[index]
+        second = statements[index + 1]
+        if (
+            not isinstance(first, ast.Assign)
+            or not isinstance(second, ast.Assign)
+            or second.value is None
+        ):
+            continue
+
+        _rename_dataframe_references(condition, intermediate, source_name)
+        moved_filter = ast.Subscript(
+            value=ast.copy_location(ast.Name(id=source_name, ctx=ast.Load()), first.value),
+            slice=condition,
+            ctx=ast.Load(),
+        )
+        if mode == "selection":
+            if not isinstance(first.value, ast.Subscript):
+                continue
+            projection = copy.deepcopy(first.value.slice)
+            second.value = ast.Subscript(
+                value=moved_filter,
+                slice=projection,
+                ctx=ast.Load(),
+            )
+        else:
+            if not isinstance(first.value, ast.Call):
+                continue
+            sort_call = copy.deepcopy(first.value)
+            if not isinstance(sort_call.func, ast.Attribute):
+                continue
+            sort_call.func.value = moved_filter
+            second.value = sort_call
+
+        removed_statements.append(index)
+        changes.append(
+            RewriteChange(
+                lineno=line,
+                source_csv=None,
+                reason=reason,
+                action="filter_pushdown",
+            )
+        )
+    for index in reversed(removed_statements):
+        del tree.body[index]
+    return changes
+
+
+def _sort_allows_filter_pushdown(operation: IROperation) -> bool:
+    if operation.arguments.get("kind") not in {"stable", "mergesort"}:
+        return False
+    if operation.arguments.get("ignore_index") not in (None, False):
+        return False
+    by = operation.arguments.get("by")
+    if isinstance(by, str):
+        return True
+    return isinstance(by, (tuple, list)) and len(by) == 1
+
+
+def _intermediate_used_only_by_filter(
+    statements: list[ast.stmt],
+    filter_index: int,
+    intermediate: str,
+    filter_result: str,
+) -> bool:
+    if intermediate == filter_result:
+        return True
+    for statement in statements[filter_index + 1 :]:
+        if any(
+            isinstance(node, ast.Name)
+            and node.id == intermediate
+            and isinstance(node.ctx, ast.Load)
+            for node in ast.walk(statement)
+        ):
+            return False
+        if _assignment_target(statement) == intermediate:
+            return True
+    return True
+
+
+def _assignment_target(statement: ast.stmt) -> str | None:
+    if (
+        isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and isinstance(statement.targets[0], ast.Name)
+    ):
+        return statement.targets[0].id
+    return None
+
+
+def _schema_before_definition(
+    program: IRProgram,
+    operation_index: int,
+    dataframe: str,
+) -> frozenset[str] | None:
+    for operation in reversed(program.operations[:operation_index]):
+        if operation.result == dataframe:
+            return operation.columns
+    return None
+
+
+def _rename_dataframe_references(
+    expression: ast.expr,
+    old_name: str,
+    new_name: str,
+) -> None:
+    if old_name == new_name:
+        return
+    for node in ast.walk(expression):
+        if (
+            isinstance(node, ast.Name)
+            and node.id == old_name
+            and isinstance(node.ctx, ast.Load)
+        ):
+            node.id = new_name
+
+
+def _node_location(node: ast.AST) -> tuple[int, int]:
+    return (
+        getattr(node, "lineno", -1),
+        getattr(node, "col_offset", -1),
+    )
+
+
+def _ast_to_source(tree: ast.Module, reference_source: str) -> str:
+    ast.fix_missing_locations(tree)
+    source = ast.unparse(tree)
+    if reference_source.endswith(("\n", "\r")):
+        source += "\n"
+    return source
+
+
+def _prune_read_csv_columns(
+    tree: ast.Module,
+    program: IRProgram,
+    analysis: AnalysisResult,
+    base_dir: Path,
+) -> list[RewriteChange]:
+    calls_by_location: dict[tuple[int, int], ast.Call] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _is_read_csv_call(node):
+            location = _node_location(node)
+            if location in calls_by_location:
+                raise _RewriteUncertain("Ambiguous read_csv source location.")
+            calls_by_location[location] = node
+
+    changes: list[RewriteChange] = []
+    for usage in analysis.read_csv_usage:
+        if not usage.pruning_safe or usage.unused:
+            continue
+        if usage.needed_columns is None:
+            raise _RewriteUncertain("Analysis did not provide a known needed-column set.")
+        if not usage.needed_columns:
+            raise _RewriteUncertain("Pruning to an empty column set is unsafe.")
+        if usage.operation_index < 0 or usage.operation_index >= len(program.operations):
+            raise _RewriteUncertain("Analysis refers to a missing IR operation.")
+        operation = program.operations[usage.operation_index]
+        if operation.kind != OperationKind.READ_CSV or not isinstance(operation.node, ast.Call):
+            raise _RewriteUncertain("Analysis does not point to a read_csv AST call.")
+
+        call = calls_by_location.get(_node_location(operation.node))
+        if call is None or _read_csv_path(call) != usage.source_csv:
+            raise _RewriteUncertain("Could not match an analyzed read_csv to source.")
+
+        header = _read_csv_header(usage.source_csv, base_dir)
+        if header is None:
+            raise _RewriteUncertain(
+                f"Could not read the CSV header for {usage.source_csv!r}."
+            )
+        if not usage.needed_columns.issubset(header):
+            raise _RewriteUncertain(
+                f"Needed columns do not match the header for {usage.source_csv!r}."
+            )
+
+        usecols_keywords = [
+            keyword for keyword in call.keywords if keyword.arg == "usecols"
+        ]
+        if len(usecols_keywords) > 1:
+            raise _RewriteUncertain("Duplicate usecols arguments are ambiguous.")
+        if usecols_keywords:
+            current_columns = _literal_column_list(usecols_keywords[0].value)
+            if current_columns is None:
+                raise _RewriteUncertain("Existing usecols is not a literal column list.")
+            if not set(current_columns).issubset(header):
+                raise _RewriteUncertain("Existing usecols contains columns not in the CSV.")
+        else:
+            current_columns = header
+
+        current_set = set(current_columns)
+        if not usage.needed_columns.issubset(current_set):
+            raise _RewriteUncertain("Needed columns are absent from the existing usecols.")
+
+        target_columns = tuple(column for column in header if column in usage.needed_columns)
+        removed = tuple(
+            column
+            for column in header
+            if column in current_set and column not in usage.needed_columns
+        )
+        if not removed:
+            continue
+
+        usecols_value = ast.List(
+            elts=[ast.Constant(value=column) for column in target_columns],
+            ctx=ast.Load(),
+        )
+        if usecols_keywords:
+            usecols_keywords[0].value = usecols_value
+        else:
+            call.keywords.append(ast.keyword(arg="usecols", value=usecols_value))
+
+        changes.append(
+            RewriteChange(
+                lineno=operation.lineno or getattr(call, "lineno", 1),
+                source_csv=usage.source_csv,
+                reason="Columns are not live downstream.",
+                columns_removed=removed,
+            )
+        )
+    return changes
 
 
 def _is_read_csv_call(call: ast.Call) -> bool:

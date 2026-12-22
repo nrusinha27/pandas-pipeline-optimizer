@@ -27,6 +27,37 @@ def _snap_csv_files(root: Path) -> dict[str, bytes]:
     }
 
 
+def _run_script_pair(
+    source: str,
+    rewritten: str,
+    csv_files: dict[str, str],
+) -> tuple[tuple[str, dict[str, bytes]], tuple[str, dict[str, bytes]]]:
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        results = []
+        for name, script_text in (("original", source), ("rewritten", rewritten)):
+            run_root = root / name
+            run_root.mkdir()
+            for relative_path, contents in csv_files.items():
+                csv_path = run_root / relative_path
+                csv_path.parent.mkdir(parents=True, exist_ok=True)
+                csv_path.write_text(contents, encoding="utf-8")
+            script_path = run_root / "script.py"
+            script_path.write_text(script_text, encoding="utf-8")
+            completed = subprocess.run(
+                [sys.executable, str(script_path)],
+                cwd=run_root,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if completed.returncode:
+                raise AssertionError(completed.stderr)
+            results.append((completed.stdout, _snap_csv_files(run_root)))
+        return results[0], results[1]
+
+
 class RewriteTests(unittest.TestCase):
     def test_example_01_adds_usecols_in_csv_order_and_reports_changes(self):
         source_path = PROJECT_ROOT / "examples" / "01_unused_column.in.py"
@@ -149,16 +180,134 @@ class RewriteTests(unittest.TestCase):
         self.assertFalse(result.changed)
         self.assertEqual(result.source, source)
 
-    def test_filter_stays_in_place_and_is_not_moved_earlier(self):
+    def test_example_02_pushes_filter_before_selection_and_preserves_output(self):
         source_path = PROJECT_ROOT / "examples" / "02_late_filter.in.py"
         source = source_path.read_text(encoding="utf-8")
         result = optimize_source(source, base_dir=PROJECT_ROOT)
         self.assertTrue(result.changed)
+        self.assertIn("filtered = sales[sales['sales'] > 100]", result.source)
+        self.assertIn("[['name', 'sales', 'region']]", result.source)
+        self.assertTrue(any(change.action == "filter_pushdown" for change in result.changes))
         self.assertLess(
-            result.source.index("selected ="),
             result.source.index("filtered ="),
+            result.source.index("[['name', 'sales', 'region']]"),
         )
-        self.assertIn("filtered = selected[selected['sales'] > 100]", result.source)
+
+        data = (PROJECT_ROOT / "data" / "sales.csv").read_text(encoding="utf-8")
+        original_result, rewritten_result = _run_script_pair(
+            source,
+            result.source,
+            {"data/sales.csv": data},
+        )
+        self.assertEqual(original_result, rewritten_result)
+
+    def test_filter_is_not_moved_when_intermediate_is_used_twice(self):
+        source = (
+            "import pandas as pd\n"
+            "df = pd.read_csv('data.csv')\n"
+            "selected = df[['name', 'sales']]\n"
+            "filtered = selected[selected['sales'] > 1]\n"
+            "print(selected)\n"
+            "print(filtered)\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "data.csv").write_text(
+                "name,sales,unused\nAda,1,x\nLin,2,y\n",
+                encoding="utf-8",
+            )
+            result = optimize_source(source, base_dir=root)
+        self.assertFalse(any(change.action == "filter_pushdown" for change in result.changes))
+        self.assertLess(result.source.index("selected ="), result.source.index("filtered ="))
+
+    def test_filter_is_not_moved_before_unstable_sort(self):
+        source = (
+            "import pandas as pd\n"
+            "df = pd.read_csv('data.csv')\n"
+            "ordered = df.sort_values('rank')\n"
+            "filtered = ordered[ordered['keep'] > 0]\n"
+            "print(filtered)\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "data.csv").write_text(
+                "rank,keep\n2,1\n1,1\n",
+                encoding="utf-8",
+            )
+            result = optimize_source(source, base_dir=root)
+        self.assertFalse(any(change.action == "filter_pushdown" for change in result.changes))
+
+    def test_filter_is_not_moved_before_stable_sort_with_ignore_index(self):
+        source = (
+            "import pandas as pd\n"
+            "df = pd.read_csv('data.csv')\n"
+            "ordered = df.sort_values('rank', kind='stable', ignore_index=True)\n"
+            "filtered = ordered[ordered['keep'] > 0]\n"
+            "print(filtered)\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "data.csv").write_text(
+                "rank,keep\n2,1\n1,1\n",
+                encoding="utf-8",
+            )
+            result = optimize_source(source, base_dir=root)
+        self.assertFalse(any(change.action == "filter_pushdown" for change in result.changes))
+
+    def test_filter_moves_before_stable_sort_and_preserves_output(self):
+        source = (
+            "import pandas as pd\n"
+            "df = pd.read_csv('data.csv')\n"
+            "ordered = df.sort_values('rank', kind='stable')\n"
+            "filtered = ordered[ordered['keep'] > 0]\n"
+            "print(filtered)\n"
+            "filtered.to_csv('result.csv')\n"
+        )
+        data = "rank,keep,name\n2,1,Ada\n1,0,Lin\n2,1,Sam\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "data.csv").write_text(data, encoding="utf-8")
+            result = optimize_source(source, base_dir=root)
+        self.assertTrue(any(change.action == "filter_pushdown" for change in result.changes))
+        original_result, rewritten_result = _run_script_pair(
+            source,
+            result.source,
+            {"data.csv": data},
+        )
+        self.assertEqual(original_result, rewritten_result)
+
+    def test_filter_is_not_moved_across_merge_or_groupby(self):
+        source = (
+            "import pandas as pd\n"
+            "left = pd.read_csv('left.csv')\n"
+            "right = pd.read_csv('right.csv')\n"
+            "merged = left.merge(right, on='id')\n"
+            "filtered_merge = merged[merged['value'] > 0]\n"
+            "grouped = left.groupby('kind').agg({'value': 'sum'})\n"
+            "filtered_group = grouped[grouped['value'] > 0]\n"
+            "print(filtered_merge)\n"
+            "print(filtered_group)\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "left.csv").write_text(
+                "id,kind,value\n1,a,2\n2,b,-1\n",
+                encoding="utf-8",
+            )
+            (root / "right.csv").write_text(
+                "id,label\n1,x\n2,y\n",
+                encoding="utf-8",
+            )
+            result = optimize_source(source, base_dir=root)
+        self.assertFalse(any(change.action == "filter_pushdown" for change in result.changes))
+        self.assertLess(
+            result.source.index("merged ="),
+            result.source.index("filtered_merge ="),
+        )
+        self.assertLess(
+            result.source.index("grouped ="),
+            result.source.index("filtered_group ="),
+        )
 
     def test_cli_writes_separate_output_and_prints_change_list(self):
         source_path = PROJECT_ROOT / "examples" / "01_unused_column.in.py"
@@ -174,6 +323,18 @@ class RewriteTests(unittest.TestCase):
             self.assertEqual(source_path.read_text(encoding="utf-8"), original)
             self.assertIn("line 3", output.getvalue())
             self.assertIn("removed [region, year]", output.getvalue())
+
+    def test_cli_reports_filter_move_line_and_reason(self):
+        source_path = PROJECT_ROOT / "examples" / "02_late_filter.in.py"
+        with tempfile.TemporaryDirectory() as temporary:
+            output_path = Path(temporary) / "optimized.py"
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                result_code = main([str(source_path), "-o", str(output_path)])
+
+        self.assertEqual(result_code, 0)
+        self.assertIn("line 5: moved filter earlier", output.getvalue())
+        self.assertIn("predicate columns exist in the source", output.getvalue())
 
     def test_optimize_file_rejects_output_equal_to_input(self):
         source_path = PROJECT_ROOT / "examples" / "01_unused_column.in.py"

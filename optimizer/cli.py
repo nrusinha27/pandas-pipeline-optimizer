@@ -15,7 +15,7 @@ def optimize_source(
     source: str,
     base_dir: str | Path | None = None,
 ) -> RewriteResult:
-    """Run frontend, IR, liveness, and safe column-pruning phases."""
+    """Run frontend, IR, liveness, safe filter pushdown, and column pruning."""
     parsed = parse_source(source, base_dir=base_dir)
     ir = build_ir(parsed)
     analysis = analyze_columns(ir)
@@ -52,13 +52,16 @@ def _print_result(result: RewriteResult, output_path: Path) -> None:
     if result.changes:
         print("Changes:")
         for change in result.changes:
-            removed = ", ".join(change.columns_removed)
-            print(
-                f"  line {change.lineno}: removed [{removed}] from "
-                f"{change.source_csv} ({change.reason})"
-            )
+            if change.action == "filter_pushdown":
+                print(f"  line {change.lineno}: moved filter earlier ({change.reason})")
+            else:
+                removed = ", ".join(change.columns_removed)
+                print(
+                    f"  line {change.lineno}: removed [{removed}] from "
+                    f"{change.source_csv} ({change.reason})"
+                )
     else:
-        print(f"No changes: {result.reason or 'no safe pruning applied.'}")
+        print(f"No changes: {result.reason or 'no safe rewrite applied.'}")
     print(f"Wrote {output_path}")
 
 

@@ -1,8 +1,8 @@
 # Pandas Pipeline Optimizer
 
-This course project reads a Python/pandas script and rewrites it to remove
-unneeded work. It uses Python's `ast` module and is currently a project
-skeleton; optimizer behavior is intentionally not implemented yet.
+This course project reads a supported Python/pandas script and safely rewrites
+it to remove unneeded work. It uses Python's `ast` module for parsing and
+source generation.
 
 ## Pipeline
 
@@ -10,7 +10,7 @@ skeleton; optimizer behavior is intentionally not implemented yet.
 
 ## Supported input
 
-The planned implementation accepts straight-line scripts using:
+The implementation accepts straight-line scripts using:
 
 - `pandas.read_csv`
 - boolean filters
@@ -23,10 +23,14 @@ The planned implementation accepts straight-line scripts using:
 
 ## Safety
 
-If the optimizer sees any unsupported statement or cannot prove what is safe,
-it returns the original source unchanged. If a whole DataFrame is sent to
-`print`, `to_csv`, or otherwise used as a whole, every one of its columns is
-considered used.
+The optimizer returns the original source unchanged if it sees unsupported
+syntax or cannot prove a rewrite safe. It prunes unused CSV columns when the
+analysis says pruning is safe. It can also move a filter before a column
+selection, or before a stable `sort_values` that preserves the index, when the
+intermediate DataFrame has no other uses and the filter columns exist at the
+new position. Filters are never moved across merges or groupby aggregations.
+If a whole DataFrame is sent to `print` or `to_csv`, every column is considered
+used.
 
 ## Project layout
 
@@ -37,9 +41,9 @@ considered used.
   Operations retain their line number and original AST node, and filters retain
   the columns read by their condition.
 - `optimizer/analysis.py`: computes which columns are live at each step.
-- `optimizer/rewrite.py`: applies safe source rewrites.
+- `optimizer/rewrite.py`: applies safe filter pushdown and CSV column pruning.
 - `optimizer/cli.py`: runs the pipeline from a file or command line.
-- `tests/`: scaffold tests.
+- `tests/`: frontend, IR, analysis, rewrite, and example comparison tests.
 - `examples/`: input scripts and expected output scripts.
 - `data/`: small CSV inputs used by examples.
 
