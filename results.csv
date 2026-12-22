@@ -1,0 +1,4 @@
+Metric,Original,Optimized,Optimized vs original
+Median runtime (seconds),3.7352,3.1372,-16.01%
+Median peak working set (MiB),180.60,116.07,-35.73%
+Output bytes identical,Yes,Yes,Exact byte comparison
