@@ -46,6 +46,9 @@ used.
 - `optimizer/analysis.py`: computes which columns are live at each step.
 - `optimizer/rewrite.py`: applies safe filter pushdown, dead-code removal, and
   CSV column pruning.
+- `optimizer/graph.py`: creates a DOT data-flow graph with liveness labels.
+- `optimizer/warnings_check.py`: reports slow `.iterrows()` usage without
+  rewriting the source.
 - `optimizer/cli.py`: runs the pipeline from a file or command line.
 - `tests/`: frontend, IR, analysis, rewrite, and example comparison tests.
 - `examples/`: input scripts and expected output scripts.

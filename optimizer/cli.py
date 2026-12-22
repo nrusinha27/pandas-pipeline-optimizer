@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .analysis import analyze_columns
 from .frontend import parse_source
+from .warnings_check import SlowPatternWarning, check_slow_patterns
 from .ir import build_ir
 from .rewrite import RewriteResult, rewrite_source
 
@@ -70,6 +71,17 @@ def _print_result(result: RewriteResult, output_path: Path) -> None:
     print(f"Wrote {output_path}")
 
 
+def _print_slow_pattern_warnings(
+    warnings: list[SlowPatternWarning],
+) -> None:
+    if not warnings:
+        return
+    print("Slow-pattern warnings:")
+    for warning in warnings:
+        print(f"  line {warning.lineno}: {warning.message}")
+        print(f"    Suggestion: {warning.suggestion}")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Optimize an input script and write it to a required separate output."""
     parser = argparse.ArgumentParser(description="Optimize a straight-line pandas pipeline")
@@ -87,6 +99,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as error:
         parser.error(str(error))
     _print_result(result, args.output)
+    warnings = check_slow_patterns(args.input.read_text(encoding="utf-8"))
+    _print_slow_pattern_warnings(warnings)
     return 0
 
 

@@ -59,8 +59,8 @@ class ScaffoldTests(unittest.TestCase):
         examples = Path(__file__).resolve().parents[1] / "examples"
         inputs = sorted(examples.glob("*.in.py"))
         expected = sorted(examples.glob("*.out.py"))
-        self.assertEqual(len(inputs), 6)
-        self.assertEqual(len(expected), 6)
+        self.assertEqual(len(inputs), 7)
+        self.assertEqual(len(expected), 7)
 
 
 if __name__ == "__main__":

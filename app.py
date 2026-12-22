@@ -16,8 +16,10 @@ import streamlit as st
 
 from optimizer.analysis import AnalysisResult, analyze_columns
 from optimizer.frontend import ParsedProgram, TokenInfo, parse_source, tokenize_source
+from optimizer.graph import build_data_flow_dot
 from optimizer.ir import IRProgram, build_ir
 from optimizer.rewrite import RewriteResult, rewrite_source
+from optimizer.warnings_check import check_slow_patterns
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -255,6 +257,11 @@ def main() -> None:
     else:
         token_error = None
 
+    try:
+        slow_warnings = check_slow_patterns(source)
+    except SyntaxError:
+        slow_warnings = []
+
     parsed: ParsedProgram | None = None
     program: IRProgram | None = None
     analysis: AnalysisResult | None = None
@@ -290,6 +297,14 @@ def main() -> None:
         st.error(f"Syntax error at {location}: {syntax_error.msg}")
     elif token_error is not None:
         st.error(f"Could not tokenize the source: {token_error}")
+
+    if slow_warnings:
+        st.subheader("Slow-pattern warnings")
+        for warning in slow_warnings:
+            st.warning(
+                f"Line {warning.lineno}: {warning.message} "
+                f"Suggestion: {warning.suggestion}"
+            )
 
     if parsed is not None and program is not None and result is not None:
         missing_csvs = _missing_csv_paths(parsed)
@@ -347,8 +362,24 @@ def main() -> None:
         )
         st.caption("Output comparison is available only for bundled examples.")
 
-    token_tab, ast_tab, symbol_tab, ir_tab, analysis_tab, benchmark_tab = st.tabs(
-        ["Tokens", "AST", "Symbol table", "IR", "Column analysis", "Benchmark"]
+    (
+        token_tab,
+        ast_tab,
+        symbol_tab,
+        ir_tab,
+        analysis_tab,
+        graph_tab,
+        benchmark_tab,
+    ) = st.tabs(
+        [
+            "Tokens",
+            "AST",
+            "Symbol table",
+            "IR",
+            "Column analysis",
+            "Data-flow graph",
+            "Benchmark",
+        ]
     )
     with token_tab:
         if token_error is not None:
@@ -407,6 +438,37 @@ def main() -> None:
             )
         else:
             st.info("No read_csv operations were analyzed.")
+
+    with graph_tab:
+        if parsed is None or program is None or analysis is None:
+            st.info("A syntactically valid script is required to build its data-flow graph.")
+        else:
+            original_graph_column, optimized_graph_column = st.columns(2)
+            with original_graph_column:
+                st.subheader("Original code graph")
+                st.graphviz_chart(
+                    build_data_flow_dot(program, analysis),
+                    use_container_width=True,
+                )
+            with optimized_graph_column:
+                st.subheader("Optimized code graph")
+                try:
+                    optimized_parsed = parse_source(
+                        optimized_source,
+                        base_dir=PROJECT_ROOT,
+                    )
+                except SyntaxError as error:
+                    st.error(f"Could not parse optimized source: {error}")
+                else:
+                    optimized_program = build_ir(optimized_parsed)
+                    optimized_analysis = analyze_columns(optimized_program)
+                    st.graphviz_chart(
+                        build_data_flow_dot(
+                            optimized_program,
+                            optimized_analysis,
+                        ),
+                        use_container_width=True,
+                    )
 
     with benchmark_tab:
         _show_benchmark()
