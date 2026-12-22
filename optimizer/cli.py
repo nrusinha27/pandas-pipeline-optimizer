@@ -15,7 +15,7 @@ def optimize_source(
     source: str,
     base_dir: str | Path | None = None,
 ) -> RewriteResult:
-    """Run frontend, IR, liveness, safe filter pushdown, and column pruning."""
+    """Run frontend, IR, liveness, filter pushdown, dead-code removal, and pruning."""
     parsed = parse_source(source, base_dir=base_dir)
     ir = build_ir(parsed)
     analysis = analyze_columns(ir)
@@ -54,6 +54,11 @@ def _print_result(result: RewriteResult, output_path: Path) -> None:
         for change in result.changes:
             if change.action == "filter_pushdown":
                 print(f"  line {change.lineno}: moved filter earlier ({change.reason})")
+            elif change.action == "dead_code":
+                print(
+                    f"  line {change.lineno}: removed unused DataFrame assignment "
+                    f"({change.reason})"
+                )
             else:
                 removed = ", ".join(change.columns_removed)
                 print(

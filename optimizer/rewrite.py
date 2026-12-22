@@ -15,7 +15,7 @@ from .ir import IRProgram, IROperation, OperationKind, build_ir
 
 @dataclass(frozen=True)
 class RewriteChange:
-    """One filter-pushdown or read_csv column-pruning change."""
+    """One filter-pushdown, dead-code, or CSV-pruning change."""
 
     lineno: int
     source_csv: str | None
@@ -44,7 +44,7 @@ def rewrite_source(
     analysis: AnalysisResult,
     base_dir: str | Path | None = None,
 ) -> RewriteResult:
-    """Push safe filters and prune safe read_csv columns using a copied AST."""
+    """Push safe filters, remove dead DataFrames, and prune safe CSV columns."""
     if not program.supported:
         return RewriteResult(
             original_source,
@@ -61,6 +61,7 @@ def rewrite_source(
     csv_base_dir = Path.cwd() if base_dir is None else Path(base_dir)
     edited_tree = copy.deepcopy(ast.parse(original_source, mode="exec"))
     changes = _pushdown_filters(edited_tree, program)
+    working_source = original_source
 
     if changes:
         candidate_source = _ast_to_source(edited_tree, original_source)
@@ -89,6 +90,19 @@ def rewrite_source(
                 or "Could not reanalyze the moved filter.",
             )
         edited_tree = copy.deepcopy(reparsed.tree)
+        working_source = candidate_source
+
+    try:
+        (
+            working_source,
+            dead_code_changes,
+            program,
+            analysis,
+        ) = _eliminate_dead_assignments(working_source, csv_base_dir)
+    except _RewriteUncertain as error:
+        return RewriteResult(original_source, False, str(error))
+    changes.extend(dead_code_changes)
+    edited_tree = copy.deepcopy(ast.parse(working_source, mode="exec"))
 
     try:
         changes.extend(
@@ -106,13 +120,240 @@ def rewrite_source(
         return RewriteResult(
             original_source,
             False,
-            "No safe filter movement or read_csv column pruning was applicable.",
+            "No safe filter movement, dead-code removal, or CSV column pruning was applicable.",
         )
 
     rewritten = _ast_to_source(edited_tree, original_source)
     if rewritten == original_source:
         return RewriteResult(original_source, False, "AST unparse produced no source change.")
     return RewriteResult(rewritten, True, changes=tuple(changes))
+
+
+def _eliminate_dead_assignments(
+    source: str,
+    base_dir: Path,
+) -> tuple[str, list[RewriteChange], IRProgram, AnalysisResult]:
+    """Remove unused read_csv and safe literal column-selection assignments."""
+    try:
+        parsed = parse_source(source, base_dir=base_dir)
+    except SyntaxError as error:
+        raise _RewriteUncertain(
+            f"Could not parse source during dead-code analysis: {error}"
+        ) from error
+    if not parsed.supported:
+        raise _RewriteUncertain(
+            parsed.unsupported_reason or "Dead-code analysis found unsupported input."
+        )
+
+    changes: list[RewriteChange] = []
+
+    while True:
+        try:
+            program = build_ir(parsed)
+        except ValueError as error:
+            raise _RewriteUncertain(
+                f"Could not rebuild IR during dead-code analysis: {error}"
+            ) from error
+        analysis = analyze_columns(program)
+        if not program.supported or not analysis.supported:
+            raise _RewriteUncertain(
+                program.unsupported_reason
+                or analysis.unsupported_reason
+                or "Dead-code analysis could not analyze the program."
+            )
+
+        statements = parsed.tree.body
+        operations_at: dict[tuple[OperationKind, int, int], IROperation] = {}
+        operation_indexes: dict[int, int] = {}
+        for operation_index, operation in enumerate(program.operations):
+            operation_indexes[id(operation)] = operation_index
+            if operation.node is not None:
+                line, column = _node_location(operation.node)
+                operations_at[(operation.kind, line, column)] = operation
+
+        removable: list[tuple[int, RewriteChange]] = []
+        for statement_index, statement in enumerate(statements):
+            target = _assignment_target(statement)
+            if target is None or not isinstance(statement, ast.Assign):
+                continue
+            if _dataframe_result_is_used_later(
+                parsed.tree.body,
+                statement_index,
+                target,
+            ):
+                continue
+
+            value = statement.value
+            line = statement.lineno
+            if isinstance(value, ast.Call):
+                operation = operations_at.get(
+                    (OperationKind.READ_CSV, *_node_location(value))
+                )
+                if (
+                    operation is None
+                    or operation.result != target
+                    or not isinstance(operation.node, ast.Call)
+                ):
+                    continue
+                source_csv = _read_csv_path(value)
+                if source_csv is None or _read_csv_header(source_csv, base_dir) is None:
+                    continue
+                reason = (
+                    "The read_csv result is never used later and its CSV header "
+                    "is available."
+                )
+                removable.append(
+                    (
+                        statement_index,
+                        RewriteChange(
+                            lineno=line,
+                            source_csv=source_csv,
+                            reason=reason,
+                            action="dead_code",
+                        ),
+                    )
+                )
+                continue
+
+            if not isinstance(value, ast.Subscript) or not isinstance(value.value, ast.Name):
+                continue
+            if not isinstance(value.slice, ast.List):
+                continue
+            operation = operations_at.get(
+                (OperationKind.SELECT_COLUMNS, *_node_location(value))
+            )
+            if operation is None or operation.result != target:
+                continue
+            selected_columns = _literal_column_list(value.slice)
+            if selected_columns is None:
+                continue
+            operation_index = operation_indexes[id(operation)]
+            input_columns = _schema_before_definition(
+                program,
+                operation_index,
+                value.value.id,
+            )
+            if (
+                input_columns is None
+                or not set(selected_columns).issubset(input_columns)
+                or not _schema_has_available_sources(
+                    program,
+                    operation_index,
+                    value.value.id,
+                    base_dir,
+                )
+            ):
+                continue
+            removable.append(
+                (
+                    statement_index,
+                    RewriteChange(
+                        lineno=line,
+                        source_csv=None,
+                        reason=(
+                            "The selected DataFrame result is never used later, "
+                            "and every selected column is known to exist."
+                        ),
+                        action="dead_code",
+                    ),
+                )
+            )
+
+        if not removable:
+            if not changes:
+                return source, changes, program, analysis
+            current_source = _ast_to_source(parsed.tree, source)
+            try:
+                final_program = parse_source(current_source, base_dir=base_dir)
+            except SyntaxError as error:
+                raise _RewriteUncertain(
+                    f"Dead-code removal produced invalid syntax: {error}"
+                ) from error
+            if not final_program.supported:
+                raise _RewriteUncertain(
+                    final_program.unsupported_reason
+                    or "Dead-code removal produced unsupported input."
+                )
+            try:
+                program = build_ir(final_program)
+            except ValueError as error:
+                raise _RewriteUncertain(
+                    f"Could not rebuild IR after dead-code removal: {error}"
+                ) from error
+            analysis = analyze_columns(program)
+            if not program.supported or not analysis.supported:
+                raise _RewriteUncertain(
+                    program.unsupported_reason
+                    or analysis.unsupported_reason
+                    or "Could not analyze the dead-code result."
+                )
+            return current_source, changes, program, analysis
+
+        for statement_index, _ in reversed(removable):
+            del statements[statement_index]
+        changes.extend(change for _, change in removable)
+
+
+def _dataframe_result_is_used_later(
+    statements: list[ast.stmt],
+    statement_index: int,
+    dataframe: str,
+) -> bool:
+    for statement in statements[statement_index + 1 :]:
+        if isinstance(statement, ast.Assign):
+            target = _assignment_target(statement)
+            if target == dataframe:
+                return _expression_loads_name(statement.value, dataframe)
+        if any(
+            isinstance(node, ast.Name)
+            and node.id == dataframe
+            and isinstance(node.ctx, ast.Load)
+            for node in ast.walk(statement)
+        ):
+            return True
+    return False
+
+
+def _schema_has_available_sources(
+    program: IRProgram,
+    operation_index: int,
+    dataframe: str,
+    base_dir: Path,
+) -> bool:
+    def trace(
+        name: str,
+        before_index: int,
+        visited: frozenset[int],
+    ) -> bool:
+        for index in range(before_index - 1, -1, -1):
+            operation = program.operations[index]
+            if operation.result != name:
+                continue
+            if index in visited or operation.columns is None:
+                return False
+            if operation.kind == OperationKind.READ_CSV:
+                source_csv = operation.arguments.get("source_csv")
+                return (
+                    isinstance(source_csv, str)
+                    and _read_csv_header(source_csv, base_dir) is not None
+                )
+            next_visited = visited | {index}
+            return all(
+                trace(input_name, index, next_visited)
+                for input_name in operation.inputs
+            )
+        return False
+
+    return trace(dataframe, operation_index, frozenset())
+
+
+def _expression_loads_name(expression: ast.expr, name: str) -> bool:
+    return any(
+        isinstance(node, ast.Name)
+        and node.id == name
+        and isinstance(node.ctx, ast.Load)
+        for node in ast.walk(expression)
+    )
 
 
 def _pushdown_filters(

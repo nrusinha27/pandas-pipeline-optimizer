@@ -1,4 +1,4 @@
-"""Tests for safe read_csv column-pruning source rewrites."""
+"""Tests for safe pandas pipeline source rewrites."""
 
 from __future__ import annotations
 
@@ -56,6 +56,42 @@ def _run_script_pair(
                 raise AssertionError(completed.stderr)
             results.append((completed.stdout, _snap_csv_files(run_root)))
         return results[0], results[1]
+
+
+def _run_script_outcome_pair(
+    source: str,
+    rewritten: str,
+    csv_files: dict[str, str],
+) -> tuple[tuple[int, str, str, dict[str, bytes]], tuple[int, str, str, dict[str, bytes]]]:
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        outcomes = []
+        for name, script_text in (("original", source), ("rewritten", rewritten)):
+            run_root = root / name
+            run_root.mkdir()
+            for relative_path, contents in csv_files.items():
+                csv_path = run_root / relative_path
+                csv_path.parent.mkdir(parents=True, exist_ok=True)
+                csv_path.write_text(contents, encoding="utf-8")
+            script_path = run_root / "script.py"
+            script_path.write_text(script_text, encoding="utf-8")
+            completed = subprocess.run(
+                [sys.executable, str(script_path)],
+                cwd=run_root,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            outcomes.append(
+                (
+                    completed.returncode,
+                    completed.stdout,
+                    completed.stderr,
+                    _snap_csv_files(run_root),
+                )
+            )
+        return outcomes[0], outcomes[1]
 
 
 class RewriteTests(unittest.TestCase):
@@ -179,6 +215,110 @@ class RewriteTests(unittest.TestCase):
         result = optimize_source(source, base_dir=PROJECT_ROOT)
         self.assertFalse(result.changed)
         self.assertEqual(result.source, source)
+
+    def test_removes_unused_read_csv_and_preserves_output(self):
+        source = (
+            "import pandas as pd\n"
+            "unused = pd.read_csv('data.csv')\n"
+            "print()\n"
+        )
+        data = "first,second\n1,2\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "data.csv").write_text(data, encoding="utf-8")
+            result = optimize_source(source, base_dir=root)
+
+        self.assertTrue(result.changed)
+        self.assertNotIn("read_csv", result.source)
+        self.assertEqual(result.changes[0].action, "dead_code")
+        self.assertEqual(result.changes[0].lineno, 2)
+        self.assertIn("never used", result.changes[0].reason)
+        original_result, rewritten_result = _run_script_pair(
+            source,
+            result.source,
+            {"data.csv": data},
+        )
+        self.assertEqual(original_result, rewritten_result)
+
+    def test_removes_unused_selection_chain_repeatedly_and_preserves_output(self):
+        source = (
+            "import pandas as pd\n"
+            "unused = pd.read_csv('data.csv')\n"
+            "selected = unused[['first']]\n"
+            "print()\n"
+        )
+        data = "first,second\n1,2\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "data.csv").write_text(data, encoding="utf-8")
+            result = optimize_source(source, base_dir=root)
+
+        self.assertTrue(result.changed)
+        self.assertNotIn("read_csv", result.source)
+        self.assertNotIn("selected =", result.source)
+        self.assertEqual(
+            [change.action for change in result.changes],
+            ["dead_code", "dead_code"],
+        )
+        self.assertTrue(all(change.lineno is not None for change in result.changes))
+        original_result, rewritten_result = _run_script_pair(
+            source,
+            result.source,
+            {"data.csv": data},
+        )
+        self.assertEqual(original_result, rewritten_result)
+
+    def test_removes_only_unused_prior_definition_after_reassignment(self):
+        source = (
+            "import pandas as pd\n"
+            "df = pd.read_csv('old.csv')\n"
+            "df = pd.read_csv('new.csv')\n"
+            "print(df[['value']])\n"
+        )
+        csv_files = {
+            "old.csv": "old,unused\n1,x\n",
+            "new.csv": "value,unused\n2,y\n",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name, contents in csv_files.items():
+                (root / name).write_text(contents, encoding="utf-8")
+            result = optimize_source(source, base_dir=root)
+
+        self.assertTrue(result.changed)
+        self.assertNotIn("old.csv", result.source)
+        self.assertIn("new.csv", result.source)
+        self.assertEqual(result.changes[0].action, "dead_code")
+        original_result, rewritten_result = _run_script_pair(
+            source,
+            result.source,
+            csv_files,
+        )
+        self.assertEqual(original_result, rewritten_result)
+
+    def test_missing_csv_selection_chain_stays_exact_and_fails_identically(self):
+        source = (
+            "import pandas as pd\n"
+            "unused = pd.read_csv('missing.csv', usecols=['first'])\n"
+            "selected = unused[['first']]\n"
+            "print()\n"
+        )
+        result = optimize_source(source, base_dir=Path.cwd())
+
+        self.assertFalse(result.changed)
+        self.assertEqual(result.source, source)
+        original_outcome, rewritten_outcome = _run_script_outcome_pair(
+            source,
+            result.source,
+            {},
+        )
+        self.assertEqual(original_outcome[0], rewritten_outcome[0])
+        self.assertEqual(original_outcome[1], rewritten_outcome[1])
+        self.assertEqual(
+            original_outcome[2].splitlines()[-1],
+            rewritten_outcome[2].splitlines()[-1],
+        )
+        self.assertEqual(original_outcome[3], rewritten_outcome[3])
 
     def test_example_02_pushes_filter_before_selection_and_preserves_output(self):
         source_path = PROJECT_ROOT / "examples" / "02_late_filter.in.py"
@@ -335,6 +475,24 @@ class RewriteTests(unittest.TestCase):
         self.assertEqual(result_code, 0)
         self.assertIn("line 5: moved filter earlier", output.getvalue())
         self.assertIn("predicate columns exist in the source", output.getvalue())
+
+    def test_cli_reports_dead_code_line_and_reason(self):
+        source = (
+            "import pandas as pd\n"
+            "unused = pd.read_csv('data/sales.csv')\n"
+            "print()\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            input_path = Path(temporary) / "input.py"
+            output_path = Path(temporary) / "optimized.py"
+            input_path.write_text(source, encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                result_code = main([str(input_path), "-o", str(output_path)])
+
+        self.assertEqual(result_code, 0)
+        self.assertIn("line 2: removed unused DataFrame assignment", output.getvalue())
+        self.assertIn("never used later", output.getvalue())
 
     def test_optimize_file_rejects_output_equal_to_input(self):
         source_path = PROJECT_ROOT / "examples" / "01_unused_column.in.py"
